@@ -15,6 +15,10 @@ import {
 } from '../index.mjs';
 import { collect, main as cvMain } from '../scripts/check-versions.mjs';
 import { readVersions, checkConsistency, applyVersion, updateMcpbHash, main as rsMain } from '../scripts/release-sync.mjs';
+import {
+  collect as vCollect, sync as vSync, bundleFacts as vBundleFacts,
+  main as vMain, isMainModule as vIsMain,
+} from '../scripts/version.mjs';
 
 const REPO = join(dirname(fileURLToPath(import.meta.url)), '..');
 const KEY = 'kf_test_fixture';
@@ -298,4 +302,113 @@ test('release-sync CLI main: check ok, set usage, set no-op, set, check drift, -
     assert.equal(r.status, 0); assert.match(r.stdout, /fileSha256 = [0-9a-f]{64}/);
     assert.equal(run(['--check']).status, 0);
   } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+// ---------- scripts/version.mjs ----------
+
+// Fixture carrying every version-bearing artifact version.mjs reads, plus the
+// real committed bundle by default so server.json's pinned sha256 matches.
+function vFixture({ bundle = 'real' } = {}) {
+  const dir = tmp('kf-v-');
+  for (const f of ['package.json', 'manifest.json', 'server.json', 'index.mjs']) cpSync(join(REPO, f), join(dir, f));
+  if (bundle === 'real') cpSync(join(REPO, 'knowfirm-mcp-0.1.0.mcpb'), join(dir, 'knowfirm-mcp-0.1.0.mcpb'));
+  return dir;
+}
+
+test('version: readZipEntryText handles stored, deflated, absent, bad-sig and truncated bundles', () => {
+  const dir = vFixture({ bundle: 'none' });
+  try {
+    const cases = [
+      [zip([{ name: 'manifest.json', data: '{"version":"0.1.0"}', method: 0 }]), '0.1.0'],
+      [zip([{ name: 'manifest.json', data: '{"version":"0.1.0"}', method: 8 }]), '0.1.0'],
+      [zip([{ name: 'other.txt', data: 'x' }]), null],
+      [zip([{ name: 'manifest.json', data: '{"no":"version here"}' }]), null],
+      [zip([{ name: 'manifest.json', data: '{"version":"0.1.0"}', badSig: true }]), null],
+      [Buffer.alloc(40), null],
+    ];
+    for (const [bytes, want] of cases) {
+      writeFileSync(join(dir, 'knowfirm-mcp-0.1.0.mcpb'), bytes);
+      assert.equal(vBundleFacts(dir).manifestVersion, want);
+    }
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('version: non-semver bundle filename and a server.json without a sha pin parse to null', () => {
+  const noName = vFixture({ bundle: 'none' });
+  writeFileSync(join(noName, 'knowfirm-mcp-notsemver.mcpb'), zip([{ name: 'manifest.json', data: '{"version":"0.1.0"}' }]));
+  const noSha = vFixture();
+  writeFileSync(join(noSha, 'server.json'), readFileSync(join(noSha, 'server.json'), 'utf8').replace(/,?\s*"fileSha256":\s*"[0-9a-f]{64}"/, ''));
+  try {
+    assert.equal(vBundleFacts(noName).filenameVersion, null);
+    assert.ok(vCollect(noSha).items.some((i) => i.source.startsWith('MCPB sha256') && /^null !=/.test(i.version)));
+  } finally {
+    for (const d of [noName, noSha]) rmSync(d, { recursive: true, force: true });
+  }
+});
+
+test('version: a missing version slot throws a located error', () => {
+  const dir = vFixture();
+  try {
+    writeFileSync(join(dir, 'index.mjs'), 'export const nothing = true;\n');
+    assert.throws(() => vCollect(dir), /Could not find index.mjs server version in index.mjs/);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('version: collect flags zero/multiple bundles and a stale server.json sha pin', () => {
+  // Zero bundles.
+  const none = vFixture({ bundle: 'none' });
+  // Two bundles.
+  const two = vFixture();
+  writeFileSync(join(two, 'knowfirm-mcp-0.2.0.mcpb'), 'x');
+  // Correct bundle bytes but a wrong pinned sha in server.json.
+  const badSha = vFixture();
+  const s = readFileSync(join(badSha, 'server.json'), 'utf8').replace(/("fileSha256":\s*")[0-9a-f]{64}(")/, `$1${'0'.repeat(64)}$2`);
+  writeFileSync(join(badSha, 'server.json'), s);
+  try {
+    assert.ok(vCollect(none).items.some((i) => i.source === 'MCPB bundle file' && /<0 .mcpb/.test(i.version)));
+    assert.ok(vCollect(two).items.some((i) => i.source === 'MCPB bundle file' && /<2 .mcpb/.test(i.version)));
+    const bad = vCollect(badSha);
+    assert.equal(bad.ok, false);
+    assert.ok(bad.items.some((i) => i.source.startsWith('MCPB sha256') && /!=/.test(i.version)));
+  } finally {
+    for (const d of [none, two, badSha]) rmSync(d, { recursive: true, force: true });
+  }
+});
+
+test('version: sync refreshes server.json fileSha256 from the committed bundle', () => {
+  const dir = vFixture();
+  try {
+    const s = readFileSync(join(dir, 'server.json'), 'utf8').replace(/("fileSha256":\s*")[0-9a-f]{64}(")/, `$1${'0'.repeat(64)}$2`);
+    writeFileSync(join(dir, 'server.json'), s);
+    const { changed } = vSync('0.1.0', dir);
+    assert.ok(changed.includes('server.json MCPB fileSha256'));
+    assert.equal(vCollect(dir).ok, true);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('version CLI main: invalid semver, check ok, --write no-op, bump with stale bundle', () => {
+  const dir = vFixture();
+  const run = (argv) => capture(() => vMain(['node', 'version.mjs', ...argv], dir));
+  try {
+    let r = run(['x.y']);
+    assert.equal(r.status, 2); assert.match(r.stderr, /Not a semver version: x.y/);
+    r = run([]);
+    assert.equal(r.status, 0); assert.match(r.stdout, /All artifacts agree/);
+    r = run(['--write']);
+    assert.equal(r.status, 0); assert.match(r.stdout, /already in sync/);
+    // Bump beyond the committed bundle: text artifacts move, the 0.1.0 bundle
+    // stays, so the release stays red and the rebuild hint is printed.
+    r = run(['0.2.0']);
+    assert.equal(r.status, 1);
+    assert.match(r.stdout, /Synced to 0.2.0/);
+    assert.match(r.stdout, /rebuild the MCPB bundle for v0.2.0/);
+    assert.match(r.stderr, /out of sync with package.json 0.2.0/);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('version: runs as a CLI against the committed repo and isMainModule guards import', () => {
+  const r = spawnSync(process.execPath, [join(REPO, 'scripts', 'version.mjs')], { encoding: 'utf8', env: process.env });
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stdout, /All artifacts agree/);
+  assert.equal(vIsMain('file:///definitely/not/this/module.mjs'), false);
 });
